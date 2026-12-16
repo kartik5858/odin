@@ -1870,11 +1870,7 @@ import { loadPanel } from './panels.js';
           if (emCtx.account) fd.append('active_email_account', String(emCtx.account));
         }
       } catch (_e) { /* best-effort */ }
-      // Web toggle: pre-search in Chat mode only. Agent mode should not
-      // opportunistically hit SearXNG just because the chat search toggle is
-      // on; explicit web/current-info requests are handled by the backend
-	      // intent gate.
-	      const toggleState = Storage.loadToggleState();
+      const toggleState = Storage.loadToggleState();
 	      const isPlanMode = !!toggleState.plan_mode && !(el('research-toggle') && el('research-toggle').checked);
 	      let isAgentMode = (toggleState.mode || 'chat') === 'agent';
       const isIncognito = isIncognitoForSend;
@@ -1896,15 +1892,19 @@ import { loadPanel } from './panels.js';
 	        fd.append('approved_plan', _pendingApprovedPlan.slice(0, 8192));
 	        _pendingApprovedPlan = '';
 	      }
-	      if (el('web-toggle').checked) {
-	        if (!isAgentMode) {
-	          fd.append('use_web', 'true');
-        }
-      }
+      // Small local models often answer factual questions without calling a tool.
+      // Pre-search plain questions only, keeping workspace and attachment context local.
+      const webEnabled = el('web-toggle').checked && !approvalForSend && !el('research-toggle').checked;
+      const plainQuestion = !workspaceAgentIntent && !activeDocIdForSend && !ids.length &&
+        !isPlanMode && !fd.has('approved_plan') && msg === _finalMsgWithInject &&
+        msg.length <= 200 && !/[\r\n]/.test(msg) &&
+        (/\?\s*$/.test(msg) || /^(who|what|when|where|why|how|search|find|lookup|look up)\b/i.test(msg.trim()));
+      const preSearch = webEnabled && (!isAgentMode || plainQuestion);
+      if (preSearch) fd.append('use_web', 'true');
       if (isAgentMode) {
         fd.append('allow_web_search', el('web-toggle').checked ? 'true' : 'false');
       }
-	      if (!approvalForSend && el('research-toggle').checked) {
+      if (!approvalForSend && el('research-toggle').checked) {
 	        fd.append('use_research', 'true');
 	        // Research always runs in chat mode — override agent if set
 	        fd.set('mode', 'chat');
@@ -2013,7 +2013,7 @@ import { loadPanel } from './panels.js';
 
       let loadingText = 'Initializing...';
 
-      if (el('web-toggle').checked && !_isAgent) {
+      if (preSearch) {
         const _searchLabel = searchModule ? searchModule.getProviderLabel() : 'web';
         loadingText = `Searching via ${_searchLabel}...<br>
                        <span style="font-size: 0.9em; opacity: 0.8;">
@@ -2043,7 +2043,7 @@ import { loadPanel } from './panels.js';
       spinner.start();
       
       // Update spinner message based on mode
-      if (el('web-toggle').checked && !_isAgent) {
+      if (preSearch) {
         spinner.updateMessage('Searching web with ' + (searchModule ? searchModule.getProviderLabel() : 'SearXNG'));
         setTimeout(() => spinner.updateMessage('Processing results'), 1500);
       } else if (el('research-toggle').checked) {
@@ -3208,6 +3208,8 @@ import { loadPanel } from './panels.js';
                   }
                 }, 500);
                 continue;
+              } else if (json.type === 'web_search_empty') {
+                if (!_isBg) uiModule.showToast('No web sources returned. Check your internet connection and search provider.', 6500);
               } else if (json.type === 'web_sources') {
                 if (_isBg) {
                   if (json.data && json.data.length > 0) {

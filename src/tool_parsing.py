@@ -597,6 +597,85 @@ def _parse_raw_web_json_lookup(text: str) -> Optional[tuple[ToolBlock, tuple[int
     return None
 
 
+_NAMED_WEB_ARG_KEYS = ("arguments", "arguments_text", "args", "parameters", "params", "input")
+
+
+def _relaxed_json_object(text: str):
+    """Decode a JS-style object such as {query: "x"} or {'query': 'x'}; None if not possible."""
+    if not isinstance(text, str):
+        return None
+    candidate = text.strip()
+    if not candidate.startswith("{"):
+        return None
+    for attempt in (
+        candidate,
+        re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:', r'\1"\2":', candidate),
+    ):
+        for variant in (attempt, attempt.replace("'", '"')):
+            try:
+                value = json.loads(variant)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(value, dict):
+                return value
+    return None
+
+
+def _named_web_call_to_tool_block(payload) -> Optional[ToolBlock]:
+    """{"name": "web_search", "<args key>": {...} | "<json or JS-object string>" | "query"}."""
+    if not isinstance(payload, dict):
+        return None
+    mapped = _MISFENCED_WEB_TOOL_NAMES.get(str(payload.get("name") or "").strip().lower())
+    if mapped not in ("web_search", "web_fetch"):
+        return None
+    raw_args = None
+    for key in _NAMED_WEB_ARG_KEYS:
+        if key in payload:
+            raw_args = payload[key]
+            break
+    if isinstance(raw_args, str):
+        parsed = _relaxed_json_object(raw_args)
+        if parsed is None:
+            # A bare string argument is the query / URL itself.
+            raw_args = {"query" if mapped == "web_search" else "url": raw_args.strip()}
+        else:
+            raw_args = parsed
+    if not isinstance(raw_args, dict):
+        return None
+    if mapped == "web_fetch":
+        url = raw_args.get("url")
+        if isinstance(url, str) and re.match(r"https?://\S+$", url.strip()):
+            return ToolBlock("web_fetch", url.strip())
+        return None
+    return _raw_web_json_to_tool_block(raw_args)
+
+
+def _parse_named_web_json_call(text: str) -> Optional[tuple[ToolBlock, tuple[int, int]]]:
+    """Recover read-only web tool calls that local text models emit as a named
+    JSON object with a non-standard argument field, e.g.
+
+        ```json
+        {"name": "web_search", "arguments_text": "{query: \\"Salman Khan age\\"}"}
+        ```
+
+    Deliberately limited to web_search / web_fetch (read-only); every other
+    tool keeps the strict "arguments must be an object" rule.
+    """
+    if not isinstance(text, str) or not _RAW_WEB_JSON_TOOL_RE.search(text) and "web_fetch" not in text.lower():
+        return None
+    decoder = json.JSONDecoder()
+    for brace in re.finditer(r"\{", text):
+        start = brace.start()
+        try:
+            parsed, end = decoder.raw_decode(text[start:])
+        except json.JSONDecodeError:
+            continue
+        block = _named_web_call_to_tool_block(parsed)
+        if block:
+            return block, (start, start + end)
+    return None
+
+
 def _looks_like_openai_tool_call_blob(value) -> bool:
     """Return True for raw OpenAI-style tool-call JSON leaked as text."""
     if isinstance(value, list):
@@ -1466,6 +1545,13 @@ def parse_tool_blocks(text: str, skip_fenced: bool = False) -> List[ToolBlock]:
         if raw_web_json:
             blocks.append(raw_web_json[0])
 
+    # Pattern 6b: {"name": "web_search", "arguments_text": "{query: ...}"} style
+    # calls (non-standard argument key / JS-style object string).
+    if not blocks and not skip_fenced:
+        named_web = _parse_named_web_json_call(text)
+        if named_web:
+            blocks.append(named_web[0])
+
     # Pattern 7: plain `ui_control open_panel notes` line. This commonly comes
     # from weaker native-tool models after reading the tool docs but failing to
     # emit the actual structured call.
@@ -1515,6 +1601,12 @@ def strip_tool_blocks(text: str, skip_fenced: bool = False) -> str:
         if raw_web_json:
             _, (start, end) = raw_web_json
             cleaned = cleaned[:start] + cleaned[end:]
+        named_web = _parse_named_web_json_call(cleaned)
+        if named_web:
+            _, (start, end) = named_web
+            cleaned = cleaned[:start] + cleaned[end:]
+            # Drop the now-empty code fence that wrapped the call.
+            cleaned = re.sub(r"```[A-Za-z]*\s*```", "", cleaned)
     cleaned = _PLAIN_UI_OPEN_PANEL_RE.sub("", cleaned)
     # Strip bare <invoke> blocks not wrapped in <tool_call>
     cleaned = _strip_bare_invoke_markup(cleaned)

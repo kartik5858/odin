@@ -147,3 +147,33 @@ def _cache_duration_for_query(query: str) -> timedelta:
     if _is_news_query(query):
         return timedelta(minutes=30)
     return timedelta(hours=24)
+
+
+def birth_lookup_subject(query: str) -> Optional[str]:
+    """Identify standalone birth/age lookups without relying on name capitalization."""
+    text = query.strip().rstrip("?.! ").strip()
+    for pattern in (
+        r"(?:(?:what is|what's) (?:the )?)?(?:date of birth|birth date|birthday|age|dob) of (.+)",
+        r"when was (.+) born",
+        r"how old is (.+)",
+        r"(?:(?:what is|what's) )?(.+?)(?:['’]s)? (?:date of birth|birth date|birthday|age|dob)",
+    ):
+        match = re.fullmatch(pattern, text, re.I)
+        if match:
+            name = match[1].strip()
+            if not re.fullmatch(r"[^\W\d_][\w.'’-]*(?: +[^\W\d_][\w.'’-]*){0,5}", name):
+                return None
+            if name.casefold().split()[0] not in {
+                "he", "she", "his", "her", "their", "my", "your", "it", "the", "of", "what", "how", "when",
+            }:
+                return name
+    return None
+
+
+def mentions_subject(row: dict, subject: str) -> bool:
+    # Match spelling variants such as Shahrukh / Shah Rukh and URL separators.
+    def compact(text):
+        return "".join(c for c in text.casefold() if c.isalnum())
+
+    key = compact(subject)
+    return any(key in compact(str(row.get(field) or "")) for field in ("title", "snippet", "url"))

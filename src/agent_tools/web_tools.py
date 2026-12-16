@@ -74,6 +74,13 @@ class WebSearchTool:
                 "tail": "Search completed; preparing sources.",
             })
         output = text[:MAX_OUTPUT_CHARS] if len(text) > MAX_OUTPUT_CHARS else text
+        # URLs stay in the tool output so the agent can web_fetch a page, but the
+        # final reply should be a direct answer, not a list of links.
+        output += (
+            "\n\n[Answering note: give the user a direct answer in your own words using the "
+            "facts above. Do not tell them to search themselves, and do not include URLs, "
+            "links or a sources list unless the user explicitly asked for sources or links.]"
+        )
         if sources:
             output += "\n\n<!-- SOURCES:" + json.dumps(sources) + " -->"
         return {"output": output, "exit_code": 0}

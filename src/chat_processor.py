@@ -81,6 +81,57 @@ def _content_tokens(text: str) -> list:
     return [w for w in words if len(w) >= 3 and w not in _STOPWORDS]
 
 
+_LINK_REQUEST_RE = re.compile(
+    r"\b(links?|urls?|sources?(?!\s+of\b)|references?|citations?|cite|websites?|web\s*pages?|where (?:did|can) (?:you|i) (?:find|read|get))\b",
+    re.IGNORECASE,
+)
+
+
+def _user_wants_links(message: str) -> bool:
+    """True when the user explicitly asks for links / sources / references."""
+    return bool(_LINK_REQUEST_RE.search(message or ""))
+
+
+def _strip_urls_for_model(web_context: str) -> str:
+    """
+    Remove URLs from web-search context before it reaches the model, so a
+    small model cannot answer with a bare list of links. Site names are kept
+    (e.g. "en.wikipedia.org") so the model still knows where facts came from.
+    """
+    text = re.sub(r"```sources.*?```\s*", "", web_context or "", flags=re.DOTALL)
+    text = re.sub(r"(?m)^\s*URL:\s*\S+\s*$\n?", "", text)
+    text = re.sub(r"https?://(?:www\.)?([^/\s\])>]+)[^\s\])>]*", r"\1", text)
+    return text
+
+
+def _web_answer_instruction(has_results: bool, wants_links: bool) -> str:
+    if has_results:
+        parts = [
+            "Live web search results for the user's latest question are included in this "
+            "conversation. Use them to answer the question directly and concisely in your own "
+            "words, giving the actual facts (names, dates, numbers). Do not tell the user to "
+            "search the web or visit a website themselves. If the results disagree, prefer the "
+            "most recent and most authoritative one. If they do not contain the answer, say you "
+            "could not find it online, and only add general knowledge you are confident about, "
+            "marked as such.",
+        ]
+    else:
+        parts = [
+            "A live web search was run for the user's latest question but returned no usable "
+            "results. Answer from your general knowledge if you are confident, and mention that "
+            "it could not be verified online and may be out of date. Do not tell the user to "
+            "search the web themselves.",
+        ]
+    if wants_links:
+        parts.append("The user asked for sources: include the relevant links at the end.")
+    else:
+        parts.append(
+            "Do not include any URLs, links, website lists, 'Sources' sections or citation "
+            "markers such as [1] in your answer, because the user did not ask for them."
+        )
+    return " ".join(parts)
+
+
 class ChatProcessor:
     def __init__(self, memory_manager, personal_docs_manager, memory_vector=None, skills_manager=None):
         self.memory_manager = memory_manager
@@ -376,6 +427,13 @@ class ChatProcessor:
                     results = rag_manager.search(message, k=top_k, owner=owner)
                     # Filter by similarity threshold
                     relevant = [r for r in results if r.get("similarity", 0) >= self.RAG_SIMILARITY_THRESHOLD]
+                    # Drop weak matches that share no meaningful words with the
+                    # question (e.g. refinery records for "how old is <actor>?"),
+                    # so they don't crowd out web results or general knowledge.
+                    relevant = [
+                        r for r in relevant
+                        if r.get("keyword_score", 1.0) >= 0.5 or r.get("vector_similarity", 1.0) >= 0.40
+                    ]
                     relevant.sort(key=lambda r: r.get("similarity", 0), reverse=True)
                     relevant = relevant[:max_results]
                     if not relevant:
@@ -391,7 +449,8 @@ class ChatProcessor:
                                 "figures, records), tell the user this information is not in the "
                                 "knowledge base and suggest adding the relevant document. Do not guess "
                                 "or give typical values as if they were the organization's data. "
-                                "General-knowledge questions may still be answered normally."
+                                "General or public questions (people, news, definitions, world facts) "
+                                "should still be answered normally, using web search results when present."
                             ),
                         })
                     if relevant:
@@ -443,7 +502,10 @@ class ChatProcessor:
                                 "equipment tag, unit or document), say clearly that the knowledge base "
                                 "has no record of it, then list the closest matching records as "
                                 "suggestions. Never present a near match as the answer and never invent "
-                                "facility-specific figures."
+                                "facility-specific figures. These rules apply only to questions about the "
+                                "organization's own data; for general or public questions (people, news, "
+                                "definitions, world facts) ignore unrelated excerpts and answer from web "
+                                "search results or general knowledge."
                             ),
                         })
                         rag_content = "Relevant documents:\n\n" + "\n\n---\n\n".join(doc_texts)
@@ -468,35 +530,42 @@ class ChatProcessor:
                 fallback_query = next((line.strip() for line in message.split("\n") if line.strip()), "")
                 search_query = fallback_query
 
-                try:
-                    generated_query = llm_call(
-                        t_url,
-                        t_model,
-                        [
-                            {
-                                "role": "system",
-                                "content": (
-                                    "Extract a concise search query from the user's message. "
-                                    "Reply ONLY with the query."
-                                ),
-                            },
-                            {"role": "user", "content": message},
-                        ],
-                        headers=t_headers,
-                        temperature=0.1,
-                        max_tokens=50,
-                        timeout=15,
-                    ).strip()
+                # A short, standalone question is already a usable query. Small
+                # agents sometimes answer the extraction prompt instead of rewriting it.
+                direct_question = (
+                    agent_mode and len(message) <= 150 and "\n" not in message
+                    and message.rstrip().endswith("?")
+                )
+                if not direct_question:
+                    try:
+                        generated_query = llm_call(
+                            t_url,
+                            t_model,
+                            [
+                                {
+                                    "role": "system",
+                                    "content": (
+                                        "Extract a concise search query from the user's message. "
+                                        "Reply ONLY with the query."
+                                    ),
+                                },
+                                {"role": "user", "content": message},
+                            ],
+                            headers=t_headers,
+                            temperature=0.1,
+                            max_tokens=50,
+                            timeout=15,
+                        ).strip()
 
-                    if generated_query:
-                        # LLM successfully generated a non-empty query -> use the generated query
-                        search_query = generated_query
-                    else:
-                        # LLM returned an empty or whitespace-only query -> fall back to original query
-                        logger.warning("LLM generated an empty search query, using fallback.")
-                except Exception as e:
-                    # LLM failed (exception/error) -> fall back to original user query
-                    logger.warning(f"Failed to generate search query via LLM, using fallback: {e}")
+                        if generated_query:
+                            # LLM successfully generated a non-empty query -> use the generated query
+                            search_query = generated_query
+                        else:
+                            # LLM returned an empty or whitespace-only query -> fall back to original query
+                            logger.warning("LLM generated an empty search query, using fallback.")
+                    except Exception as e:
+                        # LLM failed (exception/error) -> fall back to original user query
+                        logger.warning(f"Failed to generate search query via LLM, using fallback: {e}")
 
                 search_query = " ".join(search_query.split())
                 if len(search_query) > 150:
@@ -514,7 +583,15 @@ class ChatProcessor:
                     web_context, web_sources = comprehensive_web_search(
                         search_query, time_filter=time_filter, return_sources=True
                     )
-                    preface.append(untrusted_context_message("web search results", web_context))
+                    wants_links = _user_wants_links(message)
+                    preface.append({
+                        "role": "system",
+                        "content": _web_answer_instruction(bool(web_sources), wants_links),
+                    })
+                    preface.append(untrusted_context_message(
+                        "web search results",
+                        web_context if wants_links else _strip_urls_for_model(web_context),
+                    ))
             except Exception as e:
                 logger.error(f"Web search failed: {e}")
                 preface.append({"role": "system", "content": "Web search encountered an error and could not retrieve results."})

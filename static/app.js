@@ -10,7 +10,7 @@ import modelsModule from './js/models.js?v=20260715startupcalm2';
 import ragModule from './js/rag.js';
 import presetsModule from './js/presets.js';
 import searchModule from './js/search.js';
-import chatModule from './js/chat.js?v=20260819approvalcontrol1';
+import chatModule from './js/chat.js?v=weblookup2';
 import compareModule from './js/compare/index.js?v=20260819approvalcontrol1';
 import documentModule from './js/document.js?v=20260815approvalsave1';
 import searchChatModule from './js/search-chat.js';
@@ -1701,7 +1701,7 @@ function initializeEventListeners() {
     Storage.saveToggleState(state);
   }
 
-  // Mode-affected tools: default ON in Agent mode, default OFF in Chat mode,
+  // Web pre-search is opt-in in both modes. Shell defaults on in Agent mode,
   // but the user's explicit per-mode override is persisted and honored.
   const MODE_TOOLS = [
     { btnId: 'web-toggle-btn',  checkboxId: 'web-toggle',  stateKey: 'web' },
@@ -1714,7 +1714,7 @@ function initializeEventListeners() {
     const state = loadToggleState();
     const key = _modeKey(stateKey, mode);
     if (Object.prototype.hasOwnProperty.call(state, key)) return !!state[key];
-    return mode === 'agent'; // default: ON in agent, OFF in chat
+    return stateKey === 'bash' && mode === 'agent';
   }
 
   function saveToolPref(stateKey, mode, value) {
@@ -2269,7 +2269,19 @@ function initializeEventListeners() {
     function syncMirrorStates() {
       overflowMirrors.forEach((mirror, btnId) => {
         const btn = el(btnId);
-        if (btn) mirror.classList.toggle('active', btn.classList.contains('active'));
+        if (!btn) return;
+        const active = btn.classList.contains('active');
+        mirror.classList.toggle('active', active);
+        for (const control of [btn, mirror]) {
+          control.setAttribute('aria-pressed', String(active));
+        }
+        if (btnId === 'web-toggle-btn') {
+          const state = active ? 'On' : 'Off';
+          btn.querySelector('.web-state').textContent = state;
+          btn.title = active ? 'Turn off web search' : 'Turn on web search. Queries may be sent to external search providers.';
+          mirror.querySelector('span').textContent = 'Web search · ' + state;
+          mirror.setAttribute('aria-label', 'Web search');
+        }
       });
       updatePlusDot();
     }

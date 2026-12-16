@@ -20,7 +20,7 @@ from .cache import (
     generate_cache_key,
     cleanup_cache,
 )
-from .query import _cache_duration_for_query
+from .query import _cache_duration_for_query, birth_lookup_subject, mentions_subject
 from .ranking import rank_search_results
 from .providers import (
     searxng_search_api,
@@ -278,6 +278,18 @@ def comprehensive_web_search(
 
     provider_chain = _build_provider_chain(search_provider)
 
+    subject = birth_lookup_subject(query)
+    if (subject and search_provider == "searxng" and max_pages > 0
+            and domain_whitelist is None and domain_blacklist is None
+            and not (time_filter or content_type or language or min_content_length)):
+        from .biography import lookup_birth
+
+        source = lookup_birth(subject, fetch_webpage_content)
+        if source:
+            logger.info("Found matching Wikipedia birth record")
+            context = f"[1] {source['title']} — Born: {source['birth_date']}\n{source['url']}"
+            return (context, [source]) if return_sources else context
+
     search_results = []
     provider_attempts = {}
     for provider_name in provider_chain:
@@ -285,7 +297,15 @@ def comprehensive_web_search(
         empty = False
         for attempt in range(2):
             try:
-                search_results = _call_provider(provider_name, query, fetch_count, time_filter)
+                # Leading with "date" can return calendars and date calculators.
+                # Retry with a different formulation before switching providers.
+                lookup = query
+                if subject:
+                    lookup = f"{subject} born birthday" if attempt == 0 else f'"{subject}" biography'
+                search_results = _call_provider(provider_name, lookup, fetch_count, time_filter)
+                if subject:
+                    search_results = [r for r in search_results if mentions_subject(r, subject)]
+                    logger.info("Birth lookup: %d matching results from %s", len(search_results), provider_name)
                 if search_results:
                     provider_attempts[provider_name] = f"ok ({len(search_results)})"
                     logger.info(f"Comprehensive search: {provider_name} returned {len(search_results)} results")
@@ -315,7 +335,7 @@ def comprehensive_web_search(
         logger.warning(msg)
         return (msg, []) if return_sources else msg
 
-    search_results = rank_search_results(query, search_results)
+    search_results = rank_search_results(subject or query, search_results)
 
     # URL filter helper
     def url_passes_filters(url: str) -> bool:

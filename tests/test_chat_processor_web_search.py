@@ -93,3 +93,27 @@ def test_build_context_preface_web_search_query_sanitization(monkeypatch):
     called_query = mock_web_search.call_args[0][0]
     assert len(called_query) <= 150
     assert "  " not in called_query
+
+
+def test_agent_web_questions_reach_provider_before_model(monkeypatch):
+    llm = MagicMock(return_value="unverified answer")
+    search = MagicMock(return_value=("Retrieved evidence", [{"url": "https://example.org/"}]))
+    monkeypatch.setattr("src.llm_core.llm_call", llm)
+    monkeypatch.setattr("src.chat_processor.comprehensive_web_search", search)
+    processor = ChatProcessor(memory_manager=MagicMock(), personal_docs_manager=MagicMock())
+    session = SimpleNamespace(endpoint_url="http://local", model="test", headers={})
+    for question in ("what is the date of birth of travis scott?", "Shahrukh khan Age?"):
+        for enabled in (False, True):
+            search.reset_mock()
+            context, _, sources = processor.build_context_preface(
+                message=question, session=session, agent_mode=True, use_web=enabled,
+                use_rag=False, use_memory=False, use_skills=False,
+            )
+            if enabled:
+                search.assert_called_once_with(question, time_filter=None, return_sources=True)
+                assert "Retrieved evidence" in str(context)
+                assert sources == search.return_value[1]
+            else:
+                search.assert_not_called()
+                assert not sources
+    llm.assert_not_called()

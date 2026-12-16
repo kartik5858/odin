@@ -351,6 +351,14 @@ def fetch_webpage_content(url: str, timeout: int = 5, retry_attempt: int = 0,
     if content_areas:
         for area in content_areas[:3]:
             main_content += area.get_text(separator=" ", strip=True) + " "
+    article = soup.select_one("#mw-content-text .mw-parser-output, body.mw-parser-output, article, main")
+    if article:
+        article_copy = copy.copy(article)
+        for noise in article_copy.select("nav, script, style, aside, .navbox, .mw-editsection, [role=navigation]"):
+            noise.decompose()
+        article_text = article_copy.get_text(separator=" ", strip=True)
+        if len(article_text) >= 600:
+            main_content = article_text
     main_content = re.sub(r"\s+", " ", main_content).strip()
 
     # If the heuristic finds only a tiny wrapper, fall back to body text with

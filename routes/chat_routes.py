@@ -83,6 +83,44 @@ logger = logging.getLogger(__name__)
 _active_streams: Dict[str, dict] = {}
 
 
+_AGENT_WEB_PREFETCH_SKIP_RE = re.compile(
+    r"\b(pdf|document|doc|file|folder|attachment|attached|this|above|my|our|notes?|emails?|"
+    r"calendar|tasks?|code|script|repo|summari[sz]e|translate|rewrite|draft|write|calculate|"
+    r"api\s*5[17]0|p&id|hazop|sop)\b",
+    re.IGNORECASE,
+)
+_AGENT_WEB_PREFETCH_QUESTION_RE = re.compile(
+    r"^(what|who|whom|whose|when|where|which|why|how|is|are|was|were|does|do|did|can|define|tell me)\b",
+    re.IGNORECASE,
+)
+
+
+def _should_prefetch_web_for_agent(message: Any) -> bool:
+    """
+    Agent mode normally relies on the model calling web_search itself, which
+    small local models often get wrong (wrong call format, or no call). For a
+    short standalone factual question, search up front so the answer is already
+    in context. Skipped for document/task requests and for questions that name
+    an organization in the knowledge base (those are answered from documents).
+    """
+    if not isinstance(message, str):
+        return False
+    text = message.strip()
+    if not text or len(text) > 200 or "\n" in text:
+        return False
+    if _AGENT_WEB_PREFETCH_SKIP_RE.search(text):
+        return False
+    if not (text.endswith("?") or _AGENT_WEB_PREFETCH_QUESTION_RE.match(text)):
+        return False
+    try:
+        from core.org_profile import detect_organization
+        if detect_organization(text):
+            return False
+    except Exception:
+        pass
+    return True
+
+
 def _stream_failure_status(chunk: str) -> Optional[int]:
     """Extract a provider status without retaining provider-supplied detail."""
 
@@ -1055,6 +1093,16 @@ def setup_chat_routes(
         # not chats we quietly promoted for a notes/calendar intent.
         user_requested_agent = (chat_mode == "agent")
         _search_enabled = web_search_enabled_for_turn(allow_web_search, use_web)
+        use_web = _search_enabled and str(use_web).lower() == "true"
+        if (
+            not use_web
+            and _search_enabled
+            and chat_mode == "agent"
+            and str(allow_web_search).lower() == "true"
+            and _should_prefetch_web_for_agent(message)
+        ):
+            logger.info("Agent mode: pre-fetching web results for factual question")
+            use_web = True
         _explicit_web_intent = False
         _explicit_browser_intent = False
         if isinstance(message, str):
@@ -1701,6 +1749,9 @@ def setup_chat_routes(
 
             if web_sources:
                 yield f"data: {json.dumps({'type': 'web_sources', 'data': web_sources})}\n\n"
+
+            elif use_web and allow_tool_preprocessing and not search_context:
+                yield 'data: {"type":"web_search_empty"}\n\n'
 
             # Emit which memories were injected into context (captured before stream)
             if ctx.used_memories:
@@ -2376,7 +2427,16 @@ def setup_chat_routes(
                     elif _explicit_browser_intent:
                         _forced_tools = set(_BROWSER_MCP_TOOLS)
 
-                    async for chunk in stream_agent_loop(
+                    # For a single structured result, keep the usual streaming and
+                    # persistence path without asking a model to recalculate the date.
+                    direct_answer = None
+                    if (use_web and len(web_sources or []) == 1 and not plan_mode
+                            and not tool_approval_continuation and not att_ids
+                            and not active_doc_id and not compare_mode and not do_research):
+                        from services.search.biography import birth_answer, stream_birth_answer
+
+                        direct_answer = birth_answer(message, web_sources[0])
+                    response_stream = stream_birth_answer(direct_answer) if direct_answer else stream_agent_loop(
                         sess.endpoint_url,
                         sess.model,
                         messages,
@@ -2414,7 +2474,8 @@ def setup_chat_routes(
                         external_untrusted_context_seen=external_untrusted_context_seen,
                         delegated_credential=_delegated_credential,
                         exact_approval=exact_tool_approval,
-                    ):
+                    )
+                    async for chunk in response_stream:
                         if chunk.startswith("data: ") and not chunk.startswith("data: [DONE]"):
                             try:
                                 data = json.loads(chunk[6:])
